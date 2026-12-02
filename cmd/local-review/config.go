@@ -153,9 +153,13 @@ func printConfigSources(w io.Writer) error {
 // maskSensitiveForDisplay masks API keys and strips credentials embedded
 // in base_url values before printing — config dumps should be shareable.
 // SanitizeBaseURLForDisplay covers basic-auth userinfo
-// (`https://user:pass@host`) and query-string keys (`?api_key=…`). The v0
-// `cfg.Provider` branch was removed in v0.15 along with the top-level
-// `provider:` block; all endpoints now flow through `cfg.LLMs[*]`.
+// (`https://user:pass@host`) and query-string keys (`?api_key=…`). Every
+// custom `headers` value is masked too: there's no telling a tenant id
+// from an `api-key`, so names stay visible and values never print
+// (headers_env holds env var names, not values, and prints as-is — same
+// as api_key_env). The v0 `cfg.Provider` branch was removed in v0.15
+// along with the top-level `provider:` block; all endpoints now flow
+// through `cfg.LLMs[*]`.
 func maskSensitiveForDisplay(cfg *config.Config) {
 	for name, llmCfg := range cfg.LLMs {
 		if llmCfg.APIKey != "" {
@@ -163,6 +167,14 @@ func maskSensitiveForDisplay(cfg *config.Config) {
 		}
 		if llmCfg.BaseURL != "" {
 			llmCfg.BaseURL = config.SanitizeBaseURLForDisplay(llmCfg.BaseURL)
+		}
+		if len(llmCfg.Headers) > 0 {
+			// A fresh map: the loaded one may be shared with the caller.
+			masked := make(map[string]string, len(llmCfg.Headers))
+			for h := range llmCfg.Headers {
+				masked[h] = "***"
+			}
+			llmCfg.Headers = masked
 		}
 		cfg.LLMs[name] = llmCfg
 	}

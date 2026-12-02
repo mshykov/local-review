@@ -85,16 +85,23 @@ func buildReviewPrompt(systemPrompt string) string {
 // An empty Model leaves the CLI on its default; an empty APIKey
 // means "rely on the CLI's own auth flow / OAuth session."
 //
-// Returns nil if the LLM name is unknown (for CLI agents) — provider
-// agents (BaseURL set) are always recognised, so they never return nil
-// here regardless of name.
+// Returns nil if the LLM name is unknown (for CLI agents), or for a
+// provider agent whose custom headers couldn't be resolved
+// (HeaderProblems): refusing beats sending without a declared header.
+// Any other provider agent (BaseURL set) is recognised regardless of name.
 func NewInvoker(llm LLM) Invoker {
 	// Provider agents — discriminated by BaseURL, not by name. Name is
 	// free-form for providers (user picks "qwen", "local-fast", …) so a
 	// name-switch wouldn't work. The provider invoker is one type that
 	// covers every OpenAI-compatible endpoint.
 	if llm.BaseURL != "" {
-		return provider.New(llm.Name, llm.BaseURL, llm.APIKey, llm.APIKeyEnv, llm.Model, llm.TimeoutSec)
+		// Backstop: such a provider is never Available, so Select keeps
+		// it out of every active set — this catches any future path that
+		// builds an invoker from the detected set instead.
+		if len(llm.HeaderProblems) > 0 {
+			return nil
+		}
+		return provider.New(llm.Name, llm.BaseURL, llm.APIKey, llm.APIKeyEnv, llm.Model, llm.TimeoutSec, llm.Headers)
 	}
 	switch llm.Name {
 	case "claude":

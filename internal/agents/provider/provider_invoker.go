@@ -56,7 +56,7 @@ type Invoker struct {
 	Model string
 
 	// client is the underlying HTTP client. Owns base_url, api key,
-	// timeout. Constructed by New().
+	// custom headers, timeout. Constructed by New().
 	client *llm.Client
 }
 
@@ -65,12 +65,15 @@ type Invoker struct {
 // the package default. apiKey may be empty when base_url points at a
 // local-or-LAN host (isLocalURL bypass in internal/llm) — Ollama
 // doesn't authenticate, and forcing a dummy key is exactly the
-// friction the bypass was added to remove.
-func New(name, baseURL, apiKey, apiKeyEnv, model string, timeoutSec int) *Invoker {
+// friction the bypass was added to remove. headers are the resolved
+// custom HTTP headers sent on every call (nil for none).
+func New(name, baseURL, apiKey, apiKeyEnv, model string, timeoutSec int, headers map[string]string) *Invoker {
+	client := llm.New(baseURL, apiKey, apiKeyEnv, model, timeoutSec)
+	client.Headers = headers
 	return &Invoker{
 		Name:   name,
 		Model:  model,
-		client: llm.New(baseURL, apiKey, apiKeyEnv, model, timeoutSec),
+		client: client,
 	}
 }
 

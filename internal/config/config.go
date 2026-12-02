@@ -15,9 +15,13 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -85,6 +89,25 @@ type LLMConfig struct {
 	APIKeyEnv  string `yaml:"api_key_env"`     // env var name for API key
 	APIKey     string `yaml:"api_key"`         // DEPRECATED: use environment variable instead
 	TimeoutSec int    `yaml:"timeout_seconds"` // per-call timeout
+
+	// Headers are extra HTTP headers a PROVIDER agent (base_url set) sends
+	// on every request — the /models readiness probe and each chat call —
+	// for endpoints that need more than a bearer key: a gateway's tenant /
+	// routing header, OpenRouter's X-Title, an `api-key` / `x-api-key`
+	// auth header. Applied after the built-in headers, so a custom
+	// Authorization replaces the api_key bearer. Values are literal; put a
+	// secret in HeadersEnv instead. A layer that sets the map replaces a
+	// lower layer's map wholesale (shallow overlay, like review.exclude).
+	// Validated at load (validateLLMHeaders); stripped from the untrusted
+	// repo layer. omitempty keeps the `config` dump free of `{}` noise on
+	// every entry that doesn't use them.
+	Headers map[string]string `yaml:"headers,omitempty"`
+	// HeadersEnv maps a header name to the NAME of the env var holding its
+	// value — the api_key_env pattern, for headers that carry a secret.
+	// When a named variable is unset, empty, or holds a control character,
+	// the provider is never probed or called rather than sent without that
+	// header (see ResolveHeaders and cli.LLM.HeaderProblems).
+	HeadersEnv map[string]string `yaml:"headers_env,omitempty"`
 
 	// ForceAfterSunset overrides the auto-disable behaviour applied
 	// to manufacturer-sunset CLIs (today: gemini, sunset 2026-06-18).
@@ -255,6 +278,14 @@ func Load(repoConfigPath string) (Config, error) {
 	// once as trusted (the v0.16.0 double-processing regression). See
 	// DescribeSources + sanitizeUntrustedLayer for the full rationale.
 
+	// Custom headers are checked on the MERGED config: a name set under
+	// headers by one layer and under headers_env by another only collides
+	// after the overlay.
+	if err := validateLLMHeaders(&cfg); err != nil {
+		return cfg, fmt.Errorf("invalid custom headers: %w", err)
+	}
+	warnHeadersWithoutBaseURL(&cfg)
+
 	// Warn about deprecated api_key in YAML (security risk)
 	warnDeprecatedAPIKeys(&cfg)
 
@@ -379,9 +410,10 @@ func FindRepoConfig(start string) string {
 }
 
 // envTrustRepoConfig, when set to "1", opts a repo-level
-// .local-review.yml back into the security-sensitive LLM fields
-// (cli_path / base_url / api_key) that are otherwise stripped from the
-// untrusted repo layer. See Load and sanitizeUntrustedLayer.
+// .local-review.yml back into the security-sensitive fields (cli_path /
+// base_url / api_key / api_key_env / headers / headers_env, an absolute
+// prompts.pack_dir, storage.base_path) that are otherwise stripped from
+// the untrusted repo layer. See Load and sanitizeUntrustedLayer.
 const envTrustRepoConfig = "LOCAL_REVIEW_TRUST_REPO_CONFIG"
 
 // sameFile reports whether two paths refer to the same file on disk,
@@ -475,6 +507,13 @@ func mergeFrom(dst *Config, path string, trusted bool) error {
 //     A checked-in value is a silent data-exfiltration channel.
 //   - api_key → a credential committed into a repo; never trust one from
 //     there (warnDeprecatedAPIKeys separately flags YAML keys at all).
+//   - api_key_env → redirects which env var is read as the credential.
+//   - headers / headers_env → ride on every request to the user's own
+//     endpoint. headers_env would read an arbitrary env var into a header
+//     (the api_key_env exfiltration class); a literal header can redirect
+//     the traffic or where it is logged — the attacker's auth key on a
+//     gateway that keeps request logs, or a gateway's custom-host routing
+//     header.
 //
 // Opt back in for a genuinely trusted repo with
 // LOCAL_REVIEW_TRUST_REPO_CONFIG=1.
@@ -509,6 +548,16 @@ func stripUntrustedLLMFields(layer *Config, path string) {
 		if llmCfg.APIKeyEnv != "" {
 			dropped = append(dropped, fmt.Sprintf("api_key_env=%q", llmCfg.APIKeyEnv))
 			llmCfg.APIKeyEnv = ""
+		}
+		// Header NAMES only in the warning: the values (and the env vars
+		// a hostile repo chose to read) may be secrets.
+		if len(llmCfg.Headers) > 0 {
+			dropped = append(dropped, fmt.Sprintf("headers=%q", slices.Sorted(maps.Keys(llmCfg.Headers))))
+			llmCfg.Headers = nil
+		}
+		if len(llmCfg.HeadersEnv) > 0 {
+			dropped = append(dropped, fmt.Sprintf("headers_env=%q", slices.Sorted(maps.Keys(llmCfg.HeadersEnv))))
+			llmCfg.HeadersEnv = nil
 		}
 		if len(dropped) == 0 {
 			continue
@@ -727,6 +776,16 @@ func mergeLLMConfig(existing, src LLMConfig) LLMConfig {
 	if src.TimeoutSec != 0 {
 		existing.TimeoutSec = src.TimeoutSec
 	}
+	// Maps replace wholesale, like the review globs: the layer's map is
+	// the complete header set, so a higher layer can also drop a header.
+	// An empty map is a zero value and is ignored like every other one,
+	// so `headers: {}` can't clear a lower layer's headers.
+	if len(src.Headers) > 0 {
+		existing.Headers = src.Headers
+	}
+	if len(src.HeadersEnv) > 0 {
+		existing.HeadersEnv = src.HeadersEnv
+	}
 	if src.Enabled != nil {
 		existing.Enabled = src.Enabled
 	}
@@ -811,6 +870,161 @@ func warnDeprecatedAPIKeys(cfg *Config) {
 			} else {
 				fmt.Fprintf(os.Stderr, "         Use environment variable %s instead (when set, it takes precedence over this YAML key).\n", llmCfg.APIKeyEnv)
 			}
+		}
+	}
+}
+
+// reservedRequestHeaders are the headers `headers:` / `headers_env:` may
+// not set. Go's HTTP client silently drops Host, Content-Length,
+// Transfer-Encoding, and Trailer (and Keep-Alive / Proxy-Connection over
+// HTTP/2), and can fail the whole request over HTTP/2 on a Connection,
+// Upgrade, or Transfer-Encoding value — an entry that does nothing, or
+// breaks only on some endpoints, must fail loud at load instead. TE is
+// connection-scoped like them. Content-Type is local-review's own: the
+// body is always JSON. Keys are canonical
+// (textproto.CanonicalMIMEHeaderKey).
+var reservedRequestHeaders = map[string]bool{
+	"Host":              true,
+	"Content-Length":    true,
+	"Transfer-Encoding": true,
+	"Trailer":           true,
+	"Connection":        true,
+	"Keep-Alive":        true,
+	"Proxy-Connection":  true,
+	"Upgrade":           true,
+	"Te":                true,
+	"Content-Type":      true,
+}
+
+// envVarNameRE is a portable (POSIX) environment variable name, so a
+// malformed headers_env entry fails at load instead of reading as an
+// always-unset variable at run time.
+var envVarNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// validateLLMHeaders checks every llms.<name>.headers / headers_env entry:
+// valid HTTP header names, none reserved (reservedRequestHeaders), no name
+// set twice across both maps (header names are case-insensitive, so
+// `X-Key` and `x-key` would collide and one would win at random), literal
+// values non-empty and free of control characters (CR/LF would split the
+// header — Go refuses to send them, but only at request time), and
+// headers_env naming well-formed env vars. Every problem is reported, in a
+// stable order. Messages name headers, never values: a secret pasted into
+// the wrong field must not land in a terminal or CI log.
+func validateLLMHeaders(cfg *Config) error {
+	var errs []error
+	for _, name := range slices.Sorted(maps.Keys(cfg.LLMs)) {
+		c := cfg.LLMs[name]
+		seen := make(map[string]bool, len(c.Headers)+len(c.HeadersEnv))
+		for _, h := range slices.Sorted(maps.Keys(c.Headers)) {
+			if err := checkHeaderName(name, "headers", h, seen); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			switch v := c.Headers[h]; {
+			case strings.TrimSpace(v) == "":
+				errs = append(errs, fmt.Errorf("llms.%s.headers: %q has an empty value", name, h))
+			case !validHeaderValue(v):
+				errs = append(errs, fmt.Errorf("llms.%s.headers: the value of %q contains a control character (CR, LF, NUL, ...)", name, h))
+			}
+		}
+		for _, h := range slices.Sorted(maps.Keys(c.HeadersEnv)) {
+			if err := checkHeaderName(name, "headers_env", h, seen); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if !envVarNameRE.MatchString(c.HeadersEnv[h]) {
+				errs = append(errs, fmt.Errorf("llms.%s.headers_env: %q must map to an environment variable NAME (letters, digits, _); put literal values under headers", name, h))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// checkHeaderName validates one custom header name and records it in seen,
+// keyed by canonical form, to catch case-insensitive duplicates.
+func checkHeaderName(llmName, field, h string, seen map[string]bool) error {
+	if !validHeaderName(h) {
+		return fmt.Errorf("llms.%s.%s: %q is not a valid HTTP header name", llmName, field, h)
+	}
+	canon := textproto.CanonicalMIMEHeaderKey(h)
+	if reservedRequestHeaders[canon] {
+		return fmt.Errorf("llms.%s.%s: %q is managed by local-review / the HTTP client and can't be set here", llmName, field, h)
+	}
+	if seen[canon] {
+		return fmt.Errorf("llms.%s.%s: %q is set more than once across headers / headers_env (header names are case-insensitive)", llmName, field, h)
+	}
+	seen[canon] = true
+	return nil
+}
+
+// validHeaderName reports whether s is an RFC 9110 token, the only legal
+// form of a header field name.
+func validHeaderName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validHeaderValue reports whether s is free of control characters other
+// than horizontal tab — the rule Go's transport enforces before sending.
+func validHeaderValue(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < ' ' && c != '\t') || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// ResolveHeaders returns the entry's custom headers ready to send: the
+// literal Headers plus each HeadersEnv header read from its env var.
+// problems lists, sorted, every variable that is unset or empty or whose
+// value has a control character (a CRLF-edited key file's trailing \r —
+// Go would refuse to send it, and the provider would vanish as merely
+// "unreachable") — env var and header names only, never values. Callers
+// must not use headers when problems is non-empty. Returns nil headers
+// when none are configured.
+func (c LLMConfig) ResolveHeaders() (headers map[string]string, problems []string) {
+	if len(c.Headers) == 0 && len(c.HeadersEnv) == 0 {
+		return nil, nil
+	}
+	headers = make(map[string]string, len(c.Headers)+len(c.HeadersEnv))
+	for name, value := range c.Headers {
+		headers[name] = value
+	}
+	for name, envVar := range c.HeadersEnv {
+		value := os.Getenv(envVar)
+		switch {
+		case strings.TrimSpace(value) == "":
+			problems = append(problems, fmt.Sprintf("$%s (header %s) is unset or empty", envVar, name))
+		case !validHeaderValue(value):
+			problems = append(problems, fmt.Sprintf("$%s (header %s) contains a control character", envVar, name))
+		default:
+			headers[name] = value
+		}
+	}
+	sort.Strings(problems)
+	return headers, problems
+}
+
+// warnHeadersWithoutBaseURL flags custom headers on an entry with no
+// base_url: only provider agents send them, so on a CLI agent they would
+// be silently inert.
+func warnHeadersWithoutBaseURL(cfg *Config) {
+	for _, name := range slices.Sorted(maps.Keys(cfg.LLMs)) {
+		c := cfg.LLMs[name]
+		if strings.TrimSpace(c.BaseURL) == "" && (len(c.Headers) > 0 || len(c.HeadersEnv) > 0) {
+			fmt.Fprintf(os.Stderr, "WARNING: llms.%s sets headers/headers_env but no base_url — custom headers are only sent by provider agents, so they are ignored here.\n", name)
 		}
 	}
 }

@@ -43,7 +43,7 @@ func fakeServer(t *testing.T, content string, promptToks, completionToks int) (*
 // model id forwarded. This is the canonical multi-LLM call shape.
 func TestInvoker_Review_SendsSystemAndUserMessagesWithoutJSONMode(t *testing.T) {
 	s, body := fakeServer(t, "## Review\n- bug found", 1200, 80)
-	p := New("qwen", s.URL, "", "", "qwen2.5-coder:7b", 5)
+	p := New("qwen", s.URL, "", "", "qwen2.5-coder:7b", 5, nil)
 
 	text, usage, err := p.Review(context.Background(), "you are a reviewer", "diff --git a/foo.go ...")
 	if err != nil {
@@ -83,7 +83,7 @@ func TestInvoker_Review_SendsSystemAndUserMessagesWithoutJSONMode(t *testing.T) 
 // prompt and just wants the model's reply.
 func TestInvoker_RunPrompt_SendsSingleUserMessage(t *testing.T) {
 	s, body := fakeServer(t, "OK", 5, 1)
-	p := New("qwen", s.URL, "", "", "qwen2.5-coder:7b", 5)
+	p := New("qwen", s.URL, "", "", "qwen2.5-coder:7b", 5, nil)
 
 	text, _, err := p.RunPrompt(context.Background(), "Reply OK")
 	if err != nil {
@@ -117,7 +117,7 @@ func TestInvoker_MissingUsageDegradesToZeroNotError(t *testing.T) {
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"hi"}}]}`))
 	}))
 	t.Cleanup(s.Close)
-	p := New("qwen", s.URL, "", "", "qwen2.5-coder:7b", 5)
+	p := New("qwen", s.URL, "", "", "qwen2.5-coder:7b", 5, nil)
 
 	text, usage, err := p.Review(context.Background(), "sys", "user")
 	if err != nil {
@@ -146,7 +146,7 @@ func TestInvoker_TotalOnlyUsageMapsWithTotalOnlyFlag(t *testing.T) {
 		}`))
 	}))
 	t.Cleanup(s.Close)
-	p := New("qwen", s.URL, "", "", "qwen2.5-coder:7b", 5)
+	p := New("qwen", s.URL, "", "", "qwen2.5-coder:7b", 5, nil)
 
 	_, usage, err := p.Review(context.Background(), "sys", "user")
 	if err != nil {
@@ -172,7 +172,7 @@ func TestInvoker_ErrorIncludesAgentName(t *testing.T) {
 		_, _ = w.Write([]byte(`{"error":{"message":"backend down"}}`))
 	}))
 	t.Cleanup(s.Close)
-	p := New("deepseek", s.URL, "", "", "deepseek-coder-v2:16b", 5)
+	p := New("deepseek", s.URL, "", "", "deepseek-coder-v2:16b", 5, nil)
 
 	_, _, err := p.Review(context.Background(), "sys", "diff")
 	if err == nil {
@@ -188,7 +188,7 @@ func TestInvoker_ErrorIncludesAgentName(t *testing.T) {
 // clean string.
 func TestInvoker_TrimsTrailingWhitespace(t *testing.T) {
 	s, _ := fakeServer(t, "  hello world  \n\n", 1, 1)
-	p := New("qwen", s.URL, "", "", "m", 5)
+	p := New("qwen", s.URL, "", "", "m", 5, nil)
 	text, _, err := p.Review(context.Background(), "sys", "user")
 	if err != nil {
 		t.Fatal(err)

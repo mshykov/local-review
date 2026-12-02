@@ -27,6 +27,12 @@ from untrusted layers before merge, each with a stderr warning:
 - `api_key` — secret-in-repo.
 - `api_key_env` — would otherwise let a repo redirect which env var is read as an
   agent's credential, exfiltrating an arbitrary env var as that agent's auth token.
+- `headers` / `headers_env` — custom HTTP headers sent on every request to the
+  provider endpoint. `headers_env` would let a repo read an arbitrary env var into
+  a request header (the `api_key_env` exfiltration class); a literal header can
+  redirect the traffic or where it is logged — an attacker's auth key on a gateway
+  that keeps request logs, or a gateway's custom-host routing header. The strip
+  warning names the headers, never their values.
 - `prompts.pack_dir` (absolute only) — `resolveRelativePaths` containment-checks
   only *relative* paths, so a checked-in absolute path would read
   `<dir>/<lang>.md` from an attacker-chosen location into every LLM prompt.
@@ -58,6 +64,17 @@ errors. A lexical-only check would admit symlink-escape paths
 - Never log sensitive auth data — API keys, tokens, session material. Auth-miss
   errors name the *configured env var* (e.g. `api_key_env: OPENAI_API_KEY`), never the
   key value.
+- Custom header values (`llms.<name>.headers` / `headers_env`) count as secrets: there's
+  no telling a tenant id from an `api-key`. `local-review config` masks every value, and
+  validation errors and warnings name the header (and env var), never the value.
+- Custom headers never leave the configured endpoint on a redirect. Go's HTTP client
+  strips only `Authorization`, cookies and proxy credentials when a redirect changes
+  host, and re-sends the body on a 307/308 — so with custom headers set,
+  `llm.RedirectPolicy` refuses any redirect to another host or port, or from `https` to
+  `http` (an `http`→`https` upgrade on the default ports is allowed), for both the
+  readiness probe and review calls. Hostnames compare case-insensitively for ASCII
+  only: Unicode folding would equate `ß`/`ẞ` or `σ`/`ς`, which IDNA dials as
+  different names, so any non-ASCII spelling difference is refused.
 - Don't surface raw internal errors that might embed a secret; map to an actionable
   message instead.
 

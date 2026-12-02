@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -643,7 +644,7 @@ func TestProbeAll_ProviderLight_UsesHTTPProbeNotInvoker(t *testing.T) {
 		invokerCalled = true
 		return &fakeProbeInvoker{output: "OK"}
 	}
-	probeFn := func(context.Context, string, string, time.Duration) error { return nil }
+	probeFn := func(context.Context, string, string, map[string]string, time.Duration) error { return nil }
 
 	results := ProbeAllWithInvokerFactory(context.Background(), llms, 2*time.Second, factory, probeFn, false /* strict */)
 	if len(results) != 1 {
@@ -670,7 +671,7 @@ func TestProbeAll_ProviderStrict_UsesInvokerNotHTTPProbe(t *testing.T) {
 		return &fakeProbeInvoker{output: "OK"}
 	}
 	httpProbeCalled := false
-	probeFn := func(context.Context, string, string, time.Duration) error {
+	probeFn := func(context.Context, string, string, map[string]string, time.Duration) error {
 		httpProbeCalled = true
 		return nil
 	}
@@ -696,7 +697,7 @@ func TestProbeAll_ProviderLight_TimeoutMapsToProbeTimeout(t *testing.T) {
 	llms := []LLM{
 		{Name: "slow-qwen", BaseURL: "http://example/v1"},
 	}
-	probeFn := func(ctx context.Context, _, _ string, _ time.Duration) error {
+	probeFn := func(ctx context.Context, _, _ string, _ map[string]string, _ time.Duration) error {
 		<-ctx.Done() // block until the probe's per-LLM ctx fires
 		return ctx.Err()
 	}
@@ -716,7 +717,7 @@ func TestProbeAll_ProviderLight_WrappedDeadlineMapsToTimeout(t *testing.T) {
 	llms := []LLM{
 		{Name: "slow", BaseURL: "http://example/v1"},
 	}
-	probeFn := func(ctx context.Context, _, _ string, _ time.Duration) error {
+	probeFn := func(ctx context.Context, _, _ string, _ map[string]string, _ time.Duration) error {
 		// Return a WRAPPED deadline (matches what provider.Probe actually
 		// produces) without the caller's pctx having fired yet — proves
 		// the classifier consults the error chain, not just pctx.Err().
@@ -725,5 +726,56 @@ func TestProbeAll_ProviderLight_WrappedDeadlineMapsToTimeout(t *testing.T) {
 	results := ProbeAllWithInvokerFactory(context.Background(), llms, 2*time.Second, func(LLM) Invoker { return nil }, probeFn, false)
 	if results[0].Status != ProbeTimeout {
 		t.Errorf("wrapped DeadlineExceeded must classify as ProbeTimeout, got %s (%v)", results[0].Status, results[0].Err)
+	}
+}
+
+// The light pre-flight probe must forward the provider's custom headers
+// to the HTTP probe — a dropped hop would make a header-gated gateway
+// fail pre-flight and silently leave the fan-out.
+func TestProbeAll_ProviderLight_PassesHeadersToProbe(t *testing.T) {
+	want := map[string]string{"X-Example-Header": "test-value"}
+	llms := []LLM{{Name: "gateway", BaseURL: "http://example/v1", Headers: want}}
+	var got map[string]string
+	probeFn := func(_ context.Context, _, _ string, headers map[string]string, _ time.Duration) error {
+		got = headers
+		return nil
+	}
+
+	results := ProbeAllWithInvokerFactory(context.Background(), llms, 2*time.Second, func(LLM) Invoker { return nil }, probeFn, false)
+	if !results[0].IsReady() {
+		t.Fatalf("probe should be ready, got %s (%v)", results[0].Status, results[0].Err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("probe got headers %v, want %v", got, want)
+	}
+}
+
+// The pre-flight refuses a provider whose declared headers couldn't be
+// resolved in BOTH modes, with the same message, before touching the
+// network: neither the light HTTP probe nor the strict invoker runs.
+func TestProbeAll_RefusesHeaderProblemsInBothModes(t *testing.T) {
+	llms := []LLM{{Name: "gateway", BaseURL: "http://example/v1",
+		HeaderProblems: []string{"$EXAMPLE_KEY (header X-Example-Key) is unset or empty"}}}
+	for _, strict := range []bool{false, true} {
+		probed, invoked := false, false
+		probeFn := func(context.Context, string, string, map[string]string, time.Duration) error {
+			probed = true
+			return nil
+		}
+		factory := func(LLM) Invoker {
+			invoked = true
+			return &fakeProbeInvoker{output: "OK"}
+		}
+
+		results := ProbeAllWithInvokerFactory(context.Background(), llms, 2*time.Second, factory, probeFn, strict)
+		if results[0].IsReady() || results[0].Status != ProbeError {
+			t.Errorf("strict=%v: want ProbeError, got %s (%v)", strict, results[0].Status, results[0].Err)
+		}
+		if results[0].Err == nil || !strings.Contains(results[0].Err.Error(), "$EXAMPLE_KEY") {
+			t.Errorf("strict=%v: error should name the unresolved variable, got %v", strict, results[0].Err)
+		}
+		if probed || invoked {
+			t.Errorf("strict=%v: nothing may run without the declared header (probed=%v invoked=%v)", strict, probed, invoked)
+		}
 	}
 }

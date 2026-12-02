@@ -9,7 +9,9 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -530,5 +532,457 @@ func TestComplete_BodyContainsMessages(t *testing.T) {
 	}
 	if body.Messages[1].Role != "user" || body.Messages[1].Content != "hello" {
 		t.Errorf("user message wrong: %+v", body.Messages[1])
+	}
+}
+
+// Custom headers (llms.<name>.headers / headers_env) must reach the
+// chat-completions request, applied AFTER the built-ins: a custom
+// Authorization replaces the api_key bearer (gateways with a non-Bearer
+// scheme), while Content-Type stays the client's JSON.
+func TestComplete_SendsCustomHeadersAndCustomAuthorizationWins(t *testing.T) {
+	m := newMockServer(t, okResponse("ok"))
+	c := New(m.server.URL, "sk-test", "LOCAL_REVIEW_API_KEY", "gpt-4o-mini", 5)
+	c.Headers = map[string]string{
+		"X-Example-Header": "test-value",
+		"Authorization":    "Basic dGVzdDp0ZXN0",
+	}
+	if _, _, err := c.Complete(context.Background(), []Message{{Role: "user", Content: "hi"}}, false); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	h := m.lastRequest.Header
+	if got := h.Get("X-Example-Header"); got != "test-value" {
+		t.Errorf("custom header not sent: X-Example-Header = %q", got)
+	}
+	if got := h.Get("Authorization"); got != "Basic dGVzdDp0ZXN0" {
+		t.Errorf("custom Authorization must replace the bearer, got %q", got)
+	}
+	if got := h.Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", got)
+	}
+}
+
+// SetRequestHeaders is the one place the probe and the review call get
+// their auth + custom headers from; pin each branch of its contract.
+func TestSetRequestHeaders_BearerOnlyWithKeyAndCustomHeadersWin(t *testing.T) {
+	cases := []struct {
+		name     string
+		apiKey   string
+		custom   map[string]string
+		wantAuth string
+	}{
+		{name: "no key, no headers: no Authorization at all", wantAuth: ""},
+		{name: "key only: bearer", apiKey: "sk-test", wantAuth: "Bearer sk-test"},
+		{name: "custom Authorization replaces the bearer", apiKey: "sk-test",
+			custom: map[string]string{"Authorization": "Token test-value"}, wantAuth: "Token test-value"},
+		{name: "custom headers without key leave Authorization unset",
+			custom: map[string]string{"X-Api-Key": "test-value"}, wantAuth: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{}
+			SetRequestHeaders(h, tc.apiKey, tc.custom)
+			if got := h.Get("Authorization"); got != tc.wantAuth {
+				t.Errorf("Authorization = %q, want %q", got, tc.wantAuth)
+			}
+			if _, present := h["Authorization"]; tc.wantAuth == "" && present {
+				t.Error("Authorization must be absent (an empty bearer breaks Ollama/vLLM)")
+			}
+			for k, v := range tc.custom {
+				if got := h.Get(k); got != v {
+					t.Errorf("%s = %q, want %q", k, got, v)
+				}
+			}
+		})
+	}
+}
+
+// A remote endpoint normally needs an API key before the diff is POSTed,
+// but a gateway may authenticate with its own header (`api-key`,
+// `x-api-key`), so configured custom headers defer that call to the
+// endpoint's own 401. Uses a non-local URL: an httptest server is
+// loopback and would pass via the isLocalURL bypass instead.
+func TestValidateCompleteRequest_CustomHeadersSkipKeyPrecheck(t *testing.T) {
+	c := New("https://api.example.com/v1", "", "", "gpt-4", 0)
+	if err := validateCompleteRequest(c); err == nil {
+		t.Fatal("precondition: a remote URL with no key and no headers must be refused")
+	}
+	c.Headers = map[string]string{"X-Api-Key": "test-value"}
+	if err := validateCompleteRequest(c); err != nil {
+		t.Errorf("custom headers configured: the key pre-check must defer to the endpoint, got %v", err)
+	}
+	c.BaseURL = "file:///etc/passwd"
+	if err := validateCompleteRequest(c); err == nil {
+		t.Error("custom headers must not bypass the http(s) scheme check")
+	}
+}
+
+// With custom headers the key pre-check defers to the endpoint, so a
+// forgotten `export` of the configured api_key_env reaches the endpoint
+// without a bearer. Its 401/403 must then name the empty variable — the
+// likely fix — next to the endpoint's own message; other failures, or a
+// request that did carry a key, get no such hint.
+func TestComplete_AuthRejectionNamesEmptyAPIKeyEnvWhenHeadersBypassedPrecheck(t *testing.T) {
+	m := newMockServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"No auth credentials found"}}`))
+	})
+	headers := map[string]string{"X-Title": "local-review"}
+	msgs := []Message{{Role: "user", Content: "hi"}}
+
+	c := New(m.server.URL, "", "EXAMPLE_API_KEY", "m", 5)
+	c.Headers = headers
+	_, _, err := c.Complete(context.Background(), msgs, false)
+	if err == nil {
+		t.Fatal("expected the 401 to surface as an error")
+	}
+	for _, want := range []string{"No auth credentials found", "$EXAMPLE_API_KEY is unset or empty"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should contain %q", err, want)
+		}
+	}
+
+	withKey := New(m.server.URL, "sk-test", "EXAMPLE_API_KEY", "m", 5)
+	withKey.Headers = headers
+	if _, _, err := withKey.Complete(context.Background(), msgs, false); err == nil || strings.Contains(err.Error(), "no bearer token") {
+		t.Errorf("a request that carried a key must not blame the env var, got %v", err)
+	}
+}
+
+func TestMissingKeyHint_OnlyForAuthRejectionsWithHeadersAndEmptyKeyEnv(t *testing.T) {
+	base := func() *Client {
+		c := New("https://api.example.com/v1", "", "EXAMPLE_API_KEY", "m", 0)
+		c.Headers = map[string]string{"X-Title": "local-review"}
+		return c
+	}
+	if got := missingKeyHint(base(), http.StatusForbidden); !strings.Contains(got, "$EXAMPLE_API_KEY") {
+		t.Errorf("403 with headers + empty key env should name the variable, got %q", got)
+	}
+	if got := missingKeyHint(base(), http.StatusInternalServerError); got != "" {
+		t.Errorf("a 500 is not an auth problem, got %q", got)
+	}
+	noEnv := base()
+	noEnv.APIKeyEnv = ""
+	if got := missingKeyHint(noEnv, http.StatusUnauthorized); got != "" {
+		t.Errorf("no api_key_env configured: nothing to name, got %q", got)
+	}
+	noHeaders := base()
+	noHeaders.Headers = nil
+	if got := missingKeyHint(noHeaders, http.StatusUnauthorized); got != "" {
+		t.Errorf("without custom headers the pre-check already refused; no hint expected, got %q", got)
+	}
+	// A custom Authorization replaces the bearer anyway, so the empty
+	// variable isn't the cause — e.g. a CLI-named provider that inherits
+	// ANTHROPIC_API_KEY but authenticates with its own token.
+	customAuth := base()
+	customAuth.Headers = map[string]string{"authorization": "Token test-value"}
+	if got := missingKeyHint(customAuth, http.StatusUnauthorized); got != "" {
+		t.Errorf("a custom Authorization header must suppress the hint, got %q", got)
+	}
+}
+
+// RedirectPolicy keeps custom headers on the configured endpoint: same
+// hostname AND port with the scheme unchanged, or an http→https upgrade
+// between the default ports — always judged against the ORIGINAL request
+// (via[0]), whatever hops came between. Anything else is refused once
+// custom headers are set; without them it is Go's default policy (only
+// the hop cap). A refusal names its target as scheme://host — never the
+// path, query, or a header value.
+func TestRedirectPolicy_KeepsCustomHeadersOnTheConfiguredEndpoint(t *testing.T) {
+	headers := map[string]string{"X-Api-Key": "test-secret"}
+	cases := []struct {
+		name    string
+		custom  map[string]string
+		from    string
+		prior   []string // hops already followed after from, oldest first
+		to      string
+		wantErr bool
+	}{
+		{name: "no custom headers: cross-host followed as before", from: "https://api.example.com/v1/models", to: "https://other.example.com/v1/models"},
+		{name: "same endpoint, other path", custom: headers, from: "https://api.example.com/v1/models", to: "https://api.example.com/v2/models"},
+		{name: "explicit default port is the same endpoint", custom: headers, from: "https://api.example.com/v1/models", to: "https://API.example.com:443/v1/models"},
+		{name: "http to https upgrade on default ports", custom: headers, from: "http://api.example.com/v1/models", to: "https://api.example.com/v1/models"},
+		{name: "same IPv6 endpoint (hex digits fold)", custom: headers, from: "http://[fd00::1]:11434/v1/models", to: "http://[FD00::1]:11434/v2/models"},
+		{name: "judged against the original, not the previous hop", custom: headers, from: "http://api.example.com/v1/models",
+			prior: []string{"https://api.example.com/v1/models"}, to: "http://api.example.com/v1/models2"},
+		{name: "other host", custom: headers, from: "https://api.example.com/v1/models", to: "https://other.example.com/v1/models", wantErr: true},
+		{name: "off-endpoint hop after a same-endpoint one", custom: headers, from: "https://api.example.com/v1/models",
+			prior: []string{"https://api.example.com/v1/models/"}, to: "https://other.example.com/v1/models", wantErr: true},
+		{name: "subdomain is another host here", custom: headers, from: "https://example.com/v1/models", to: "https://api.example.com/v1/models", wantErr: true},
+		{name: "same hostname, other port", custom: headers, from: "http://127.0.0.1:8080/v1/models", to: "http://127.0.0.1:9090/v1/models", wantErr: true},
+		{name: "other IPv6 host", custom: headers, from: "http://[fd00::1]:11434/v1/models", to: "http://[fd00::2]:11434/v1/models", wantErr: true},
+		{name: "upgrade from a non-default port", custom: headers, from: "http://api.example.com:8080/v1/models", to: "https://api.example.com/v1/models", wantErr: true},
+		{name: "upgrade onto a non-default https port", custom: headers, from: "http://api.example.com/v1/models", to: "https://api.example.com:8443/v1/models", wantErr: true},
+		{name: "https to http downgrade", custom: headers, from: "https://api.example.com/v1/models", to: "http://api.example.com/v1/models", wantErr: true},
+		// Unicode case folding is not DNS equality: net/http dials the
+		// IDNA form, where these are different, separately registrable
+		// names (ẞ → "ss", ß and ς kept distinct).
+		{name: "IDN: ß vs ẞ are different DNS names", custom: headers, from: "http://straße.example:8080/v1/models", to: "http://STRAẞE.example:8080/v1/models", wantErr: true},
+		{name: "IDN: σ vs ς are different DNS names", custom: headers, from: "http://σ.example/v1/models", to: "http://ς.example/v1/models", wantErr: true},
+		{name: "IDN: punycode vs Unicode spelling refused (fail closed)", custom: headers, from: "http://xn--strae-oqa.example/v1/models", to: "http://straße.example/v1/models", wantErr: true},
+		{name: "refusal names only scheme://host", custom: headers, from: "https://api.example.com/v1/models", to: "https://other.example.com:8443/v1/models?token=test-secret", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var via []*http.Request
+			for _, u := range append([]string{tc.from}, tc.prior...) {
+				r, err := http.NewRequest("GET", u, nil)
+				if err != nil {
+					t.Fatalf("bad test URL %q: %v", u, err)
+				}
+				via = append(via, r)
+			}
+			to, err := http.NewRequest("GET", tc.to, nil)
+			if err != nil {
+				t.Fatalf("bad test URL %q: %v", tc.to, err)
+			}
+			err = RedirectPolicy(tc.custom)(to, via)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if err == nil {
+				return
+			}
+			if target := fmt.Sprintf("%q", to.URL.Scheme+"://"+to.URL.Host); !strings.Contains(err.Error(), target) {
+				t.Errorf("the refusal should name its target %s: %v", target, err)
+			}
+			for _, leak := range []string{"test-secret", "token=", "/v1/models"} {
+				if strings.Contains(err.Error(), leak) {
+					t.Errorf("the refusal must name only scheme://host, but contains %q: %v", leak, err)
+				}
+			}
+		})
+	}
+
+	// Go's default cap: the 10th redirect is refused, the 9th followed —
+	// with or without custom headers (a literal, so the cap can't drift
+	// along with the constant).
+	chain := func(n int) []*http.Request {
+		via := make([]*http.Request, n)
+		for i := range via {
+			via[i], _ = http.NewRequest("GET", "https://api.example.com/v1/models", nil)
+		}
+		return via
+	}
+	next, _ := http.NewRequest("GET", "https://api.example.com/v1/models", nil)
+	for _, custom := range []map[string]string{nil, headers} {
+		if err := RedirectPolicy(custom)(next, chain(10)); err == nil {
+			t.Errorf("the 10th redirect must be refused (custom headers: %v)", custom != nil)
+		}
+		if err := RedirectPolicy(custom)(next, chain(9)); err != nil {
+			t.Errorf("the 9th redirect must be followed (custom headers: %v): %v", custom != nil, err)
+		}
+	}
+}
+
+// countingServer answers every request with a canned chat completion and
+// counts how many it received.
+func countingServer(t *testing.T) (*httptest.Server, *int32) {
+	t.Helper()
+	var n int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&n, 1)
+		okResponse("ok")(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &n
+}
+
+// redirectingServer 307-redirects every request to target + the same path
+// (a 307 re-sends the POST body — the diff — to the new location).
+func redirectingServer(t *testing.T, target string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// With custom headers, a redirect to another endpoint (here: another
+// port) is refused before anything is sent there — neither the headers
+// nor the re-sent diff reach it. Without custom headers the redirect is
+// followed exactly as before.
+func TestComplete_CrossEndpointRedirectRefusedOnlyWithCustomHeaders(t *testing.T) {
+	target, hits := countingServer(t)
+	origin := redirectingServer(t, target.URL)
+	msgs := []Message{{Role: "user", Content: "diff"}}
+
+	c := New(origin.URL+"/v1", "", "", "m", 5)
+	c.Headers = map[string]string{"X-Api-Key": "test-secret"}
+	_, _, err := c.Complete(context.Background(), msgs, false)
+	if err == nil || !strings.Contains(err.Error(), "refusing redirect") {
+		t.Fatalf("want a refused redirect, got %v", err)
+	}
+	if strings.Contains(err.Error(), "test-secret") {
+		t.Errorf("the error must not print the header value: %v", err)
+	}
+	if got := atomic.LoadInt32(hits); got != 0 {
+		t.Errorf("the redirect target must never be contacted, got %d request(s)", got)
+	}
+
+	plain := New(origin.URL+"/v1", "", "", "m", 5)
+	if _, _, err := plain.Complete(context.Background(), msgs, false); err != nil {
+		t.Fatalf("without custom headers the redirect must still be followed: %v", err)
+	}
+	if got := atomic.LoadInt32(hits); got != 1 {
+		t.Errorf("the unchanged path should reach the target once, got %d", got)
+	}
+}
+
+// A redirect that stays on the configured endpoint is still followed, and
+// the custom header still arrives.
+func TestComplete_SameEndpointRedirectKeepsCustomHeaders(t *testing.T) {
+	var gotHeader string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/chat/completions" {
+			http.Redirect(w, r, "/v2/chat/completions", http.StatusTemporaryRedirect)
+			return
+		}
+		gotHeader = r.Header.Get("X-Api-Key")
+		okResponse("ok")(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New(srv.URL+"/v1", "", "", "m", 5)
+	c.Headers = map[string]string{"X-Api-Key": "test-secret"}
+	if _, _, err := c.Complete(context.Background(), []Message{{Role: "user", Content: "hi"}}, false); err != nil {
+		t.Fatalf("a same-endpoint redirect must be followed: %v", err)
+	}
+	if gotHeader != "test-secret" {
+		t.Errorf("custom header lost on a same-endpoint redirect: %q", gotHeader)
+	}
+}
+
+// Every hop is checked, not just the first: a same-endpoint redirect
+// followed by a cross-endpoint one is refused before the target is
+// contacted.
+func TestComplete_MultiHopRedirectOffEndpointRefused(t *testing.T) {
+	target, hits := countingServer(t)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/chat/completions" {
+			http.Redirect(w, r, "/v1/chat/completions/", http.StatusTemporaryRedirect)
+			return
+		}
+		http.Redirect(w, r, target.URL+"/v1/chat/completions", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(origin.Close)
+
+	c := New(origin.URL+"/v1", "", "", "m", 5)
+	c.Headers = map[string]string{"X-Api-Key": "test-secret"}
+	_, _, err := c.Complete(context.Background(), []Message{{Role: "user", Content: "diff"}}, false)
+	if err == nil || !strings.Contains(err.Error(), "refusing redirect") {
+		t.Fatalf("the second, off-endpoint hop must be refused, got %v", err)
+	}
+	if got := atomic.LoadInt32(hits); got != 0 {
+		t.Errorf("the redirect target must never be contacted, got %d request(s)", got)
+	}
+}
+
+// A refused redirect's error must not carry the redirect target's path or
+// query: net/http puts the full Location on the *url.Error it returns, and
+// a Location can hold a presigned token. Only scheme://host may show.
+func TestComplete_RefusedRedirectErrorShowsOnlySchemeAndHost(t *testing.T) {
+	target, hits := countingServer(t)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/v1/chat/completions?token=test-secret", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(origin.Close)
+
+	c := New(origin.URL+"/v1", "", "", "m", 5)
+	c.Headers = map[string]string{"X-Api-Key": "test-value"}
+	_, _, err := c.Complete(context.Background(), []Message{{Role: "user", Content: "diff"}}, false)
+	if err == nil || !errors.Is(err, ErrRedirectRefused) {
+		t.Fatalf("want a refused redirect, got %v", err)
+	}
+	for _, leak := range []string{"token=", "test-secret", "/v1/chat/completions?"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("the error must name only scheme://host, but contains %q: %v", leak, err)
+		}
+	}
+	if !strings.Contains(err.Error(), fmt.Sprintf("%q", target.URL)) {
+		t.Errorf("the error should still name the refused target %q: %v", target.URL, err)
+	}
+	if got := atomic.LoadInt32(hits); got != 0 {
+		t.Errorf("the redirect target must never be contacted, got %d request(s)", got)
+	}
+}
+
+func TestRedactRefusedRedirect(t *testing.T) {
+	refused := fmt.Errorf("%w to %q: …", ErrRedirectRefused, "https://other.example.com")
+	ue := &url.Error{Op: "Post", URL: "https://other.example.com:8443/x?token=test-secret", Err: refused}
+
+	got := RedactRefusedRedirect(ue)
+	if strings.Contains(got.Error(), "token") || strings.Contains(got.Error(), "/x") {
+		t.Errorf("path and query must be dropped: %v", got)
+	}
+	if !strings.Contains(got.Error(), `"https://other.example.com:8443"`) {
+		t.Errorf("scheme://host should remain: %v", got)
+	}
+	if !errors.Is(got, ErrRedirectRefused) {
+		t.Error("the redacted error must still unwrap to ErrRedirectRefused")
+	}
+	if ue.URL != "https://other.example.com:8443/x?token=test-secret" {
+		t.Error("the original error must not be mutated")
+	}
+
+	unparsable := &url.Error{Op: "Post", URL: "://bad?token=test-secret", Err: refused}
+	if got := RedactRefusedRedirect(unparsable); strings.Contains(got.Error(), "token") {
+		t.Errorf("an unparsable Location must not leak either: %v", got)
+	}
+
+	other := &url.Error{Op: "Post", URL: "https://api.example.com/v1/chat/completions", Err: errors.New("connection refused")}
+	if got := RedactRefusedRedirect(other); got != error(other) {
+		t.Errorf("errors other than a refused redirect must pass through unchanged, got %v", got)
+	}
+
+	// A protocol-relative Location keeps a well-formed //host, and
+	// userinfo in a Location never shows (u.Host excludes it). The want
+	// strings are the *url.Error's own `Op "URL": ` part — the policy's
+	// message also names a host, so checking the host alone would pass
+	// even if the redaction did nothing.
+	cases := map[string]string{
+		"//other.example.com/x?token=test-secret":           `Post "//other.example.com": `,
+		"https://user:pass@other.example.com/x?token=t":     `Post "https://other.example.com": `,
+		"http://other.example.com:8080/a/b?session=test-id": `Post "http://other.example.com:8080": `,
+	}
+	for loc, want := range cases {
+		got := RedactRefusedRedirect(&url.Error{Op: "Post", URL: loc, Err: refused})
+		if !strings.Contains(got.Error(), want) {
+			t.Errorf("%q: want %s in %v", loc, want, got)
+		}
+		for _, leak := range []string{"user", "pass", "token", "session", "/x", "/a/b"} {
+			if strings.Contains(got.Error(), leak) {
+				t.Errorf("%q: redacted error leaks %q: %v", loc, leak, got)
+			}
+		}
+	}
+
+	// The hop cap is a policy stop too: its Location is redacted the same way.
+	capped := &url.Error{Op: "Get", URL: "/v1/models?token=test-secret", Err: fmt.Errorf("%w after %d redirects", ErrTooManyRedirects, maxRedirects)}
+	if got := RedactRefusedRedirect(capped); strings.Contains(got.Error(), "token") || !errors.Is(got, ErrTooManyRedirects) {
+		t.Errorf("a capped redirect must be redacted and still unwrap to ErrTooManyRedirects, got %v", got)
+	}
+}
+
+// The hop cap's error goes through the same redaction, with or without
+// custom headers: a redirect loop that adds a token to every Location
+// must not print it. The message itself stays Go's own wording.
+func TestComplete_RedirectCapErrorOmitsTheLocationQuery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/v1/chat/completions?token=test-secret", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, headers := range []map[string]string{nil, {"X-Api-Key": "test-value"}} {
+		c := New(srv.URL+"/v1", "", "", "m", 5)
+		c.Headers = headers
+		_, _, err := c.Complete(context.Background(), []Message{{Role: "user", Content: "diff"}}, false)
+		if err == nil || !errors.Is(err, ErrTooManyRedirects) || !strings.Contains(err.Error(), "stopped after 10 redirects") {
+			t.Fatalf("headers=%v: want the hop-cap error, got %v", headers, err)
+		}
+		if strings.Contains(err.Error(), "token=") || strings.Contains(err.Error(), "test-secret") {
+			t.Errorf("headers=%v: the cap error must not show the Location query: %v", headers, err)
+		}
 	}
 }

@@ -29,8 +29,17 @@ type ProviderSpec struct {
 	// (cfg.LLMs[name].APIKeyEnv). Carried through so an auth-miss error
 	// can name the variable the user configured. Empty for keyless
 	// (local/LAN) providers.
-	APIKeyEnv  string
-	TimeoutSec int
+	APIKeyEnv string
+	// Headers are the custom HTTP headers with headers_env already
+	// resolved to values (see LLM.Headers). The readiness probe sends
+	// them too, so a gateway that requires one isn't misreported as
+	// unreachable.
+	Headers map[string]string
+	// HeaderProblems replaces Headers when headers_env couldn't be
+	// resolved; DetectProviders then reports the provider unavailable
+	// without probing it (see LLM.HeaderProblems).
+	HeaderProblems []string
+	TimeoutSec     int
 }
 
 // providerProbeTimeout is the per-endpoint cap when DetectProviders
@@ -48,7 +57,9 @@ const providerProbeTimeout = 3 * time.Second
 // Available reflects ONLY endpoint reachability + auth-acceptance at
 // /v1/models. It does NOT confirm the configured Model is loaded —
 // that's the job of the strict probe (PR 3 wires --strict-probe), the
-// pre-flight in the runner, or, ultimately, the real review call.
+// pre-flight in the runner, or, ultimately, the real review call. A spec
+// carrying HeaderProblems is reported unavailable WITHOUT a probe: the
+// probe would go out missing a declared header.
 //
 // Returns an empty slice when specs is empty; never returns nil.
 func DetectProviders(ctx context.Context, specs []ProviderSpec) []LLM {
@@ -58,15 +69,18 @@ func DetectProviders(ctx context.Context, specs []ProviderSpec) []LLM {
 		wg.Add(1)
 		go func(idx int, spec ProviderSpec) {
 			defer wg.Done()
-			available := provider.Probe(ctx, spec.BaseURL, spec.APIKey, providerProbeTimeout) == nil
+			available := len(spec.HeaderProblems) == 0 &&
+				provider.Probe(ctx, spec.BaseURL, spec.APIKey, spec.Headers, providerProbeTimeout) == nil
 			out[idx] = LLM{
-				Name:       spec.Name,
-				BaseURL:    spec.BaseURL,
-				Model:      spec.Model,
-				APIKey:     spec.APIKey,
-				APIKeyEnv:  spec.APIKeyEnv,
-				TimeoutSec: spec.TimeoutSec,
-				Available:  available,
+				Name:           spec.Name,
+				BaseURL:        spec.BaseURL,
+				Model:          spec.Model,
+				APIKey:         spec.APIKey,
+				APIKeyEnv:      spec.APIKeyEnv,
+				Headers:        spec.Headers,
+				HeaderProblems: spec.HeaderProblems,
+				TimeoutSec:     spec.TimeoutSec,
+				Available:      available,
 				// Version stays empty for providers — there's no
 				// equivalent of "claude-code v2.1.x" here; the Model
 				// id is the closest analogue and lives in the dedicated

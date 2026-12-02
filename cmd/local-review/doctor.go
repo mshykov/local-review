@@ -407,9 +407,18 @@ func printLLMRow(out io.Writer, llm cli.LLM, status llmStatus, auth authStatus, 
 				fmt.Fprintf(out, "    model:         (none pinned — set `llms.%s.model:` to the model id loaded on the endpoint)\n", llm.Name)
 			}
 		case statusProviderUnreachable:
+			if len(llm.HeaderProblems) > 0 {
+				// Not probed at all (fail closed), so the generic "probe
+				// failed" note would mislead; name the unresolved headers.
+				fmt.Fprintf(out, "✗ %-15s provider     not ready\n", displayName)
+				fmt.Fprintf(out, "    endpoint:  %s\n", llm.BaseURL)
+				fmt.Fprintf(out, "    problem:   llms.%s.headers_env: %s\n", llm.Name, strings.Join(llm.HeaderProblems, "; "))
+				fmt.Fprintf(out, "    fix:       export (or fix the value of) the variable(s), or remove the header from llms.%s.headers_env — not probed: a declared header is never sent without its value\n", llm.Name)
+				break
+			}
 			fmt.Fprintf(out, "✗ %-15s provider     unreachable\n", displayName)
 			fmt.Fprintf(out, "    endpoint:  %s\n", llm.BaseURL)
-			fmt.Fprintln(out, "    note:      the /v1/models probe failed; check the endpoint is up, the host/port is reachable, and the api_key (if any) is correct")
+			fmt.Fprintln(out, "    note:      the /v1/models probe failed; check the endpoint is up, the host/port is reachable, and the api_key / custom headers (if any) are correct")
 		}
 		fmt.Fprintln(out)
 		return
