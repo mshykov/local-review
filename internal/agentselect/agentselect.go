@@ -62,7 +62,14 @@ func DropCLITwins(detected []cli.LLM, cfg config.Config) []cli.LLM {
 //
 // The api key has already been resolved by config.resolveAPIKeys
 // (env-var lookup) before this point, so the APIKey field here is the
-// actual value, not a key name.
+// actual value, not a key name. Custom headers are resolved HERE
+// (LLMConfig.ResolveHeaders reads each headers_env variable). An entry
+// whose header variable is unset, empty, or unusable keeps its spec but
+// carries HeaderProblems instead of Headers — fail closed: it is never
+// probed or called (a declared header may be a tenant / routing header),
+// yet doctor still shows its row with the reason, and Select warns when
+// the user would have run it. This constructor can't tell who is asking
+// (doctor, a default run, --only), so it reports rather than decides.
 func ProviderSpecsFromConfig(cfg config.Config) []cli.ProviderSpec {
 	names := make([]string, 0, len(cfg.LLMs))
 	for name, c := range cfg.LLMs {
@@ -75,14 +82,20 @@ func ProviderSpecsFromConfig(cfg config.Config) []cli.ProviderSpec {
 	specs := make([]cli.ProviderSpec, 0, len(names))
 	for _, name := range names {
 		c := cfg.LLMs[name]
-		specs = append(specs, cli.ProviderSpec{
+		spec := cli.ProviderSpec{
 			Name:       name,
 			BaseURL:    strings.TrimSpace(c.BaseURL),
 			Model:      c.Model,
 			APIKey:     c.APIKey,
 			APIKeyEnv:  c.APIKeyEnv,
 			TimeoutSec: c.TimeoutSec,
-		})
+		}
+		if headers, problems := c.ResolveHeaders(); len(problems) > 0 {
+			spec.HeaderProblems = problems
+		} else {
+			spec.Headers = headers
+		}
+		specs = append(specs, spec)
 	}
 	return specs
 }
@@ -98,7 +111,10 @@ func ProviderSpecsFromConfig(cfg config.Config) []cli.ProviderSpec {
 //     `--print` mode). Honoring `--only antigravity` would ship a broken
 //     run, not user intent.
 //  2. An LLM is "active" only if its readiness map says so (caller
-//     supplies; in production this comes from doctor's classify).
+//     supplies; in production this comes from doctor's classify). A
+//     provider that isn't ready because a declared custom header couldn't
+//     be resolved (cli.LLM.HeaderProblems) gets a stderr warning when the
+//     user would have run it — named by --only, or not disabled in config.
 //  3. If config explicitly sets enabled:false, skip — but report it
 //     separately so we can tell the user about the override path.
 //
@@ -139,6 +155,10 @@ func selectOnly(detected []cli.LLM, ready map[string]bool, cfg config.Config, wa
 			continue
 		}
 		if !ready[llm.Name] {
+			// Named explicitly (and --only overrides enabled: false), so
+			// say why it can't run instead of leaving only the generic
+			// "matched no ready LLMs".
+			warnHeaderProblems(llm)
 			continue
 		}
 		if isSunsetAndNotForced(llm, cfg, now) {
@@ -163,9 +183,16 @@ func selectDefault(detected []cli.LLM, ready map[string]bool, cfg config.Config,
 			continue
 		}
 		if !ready[llm.Name] {
+			// An enabled provider skipped for an unresolvable declared
+			// header gets a warning; a disabled one wouldn't have run
+			// anyway, so it stays quiet (warning on every command about a
+			// provider the user turned off trains people to skip warnings).
+			if !isConfigDisabled(cfg, llm.Name) {
+				warnHeaderProblems(llm)
+			}
 			continue
 		}
-		if c, ok := cfg.LLMs[llm.Name]; ok && c.Enabled != nil && !*c.Enabled {
+		if isConfigDisabled(cfg, llm.Name) {
 			configDisabled = append(configDisabled, llm.Name)
 			continue
 		}
@@ -186,6 +213,30 @@ func selectDefault(detected []cli.LLM, ready map[string]bool, cfg config.Config,
 		active = append(active, applyConfig(llm, cfg))
 	}
 	return active, configDisabled, sunsetDropped
+}
+
+// isConfigDisabled reports whether llms.<name>.enabled is explicitly false
+// — the one definition of "turned off in config" selectDefault uses both
+// to skip an agent and to decide whether its header problems are worth a
+// warning, so the two can't drift apart.
+func isConfigDisabled(cfg config.Config, name string) bool {
+	c, ok := cfg.LLMs[name]
+	return ok && c.Enabled != nil && !*c.Enabled
+}
+
+// warnHeaderProblems explains why a provider the user would have run is
+// skipped: a custom header it declares couldn't be resolved, so it was
+// neither probed nor called. A no-op for every other not-ready agent,
+// which stays silent as before. One write, so the warning stays
+// contiguous.
+func warnHeaderProblems(llm cli.LLM) {
+	if len(llm.HeaderProblems) == 0 {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "WARNING: skipping provider %q — llms.%s.headers_env: %s\n"+
+		"         A declared custom header is never sent without a usable value. Export (or fix the value of)\n"+
+		"         the variable(s), or remove the header from llms.%s.headers_env.\n",
+		llm.Name, llm.Name, strings.Join(llm.HeaderProblems, "; "), llm.Name)
 }
 
 // isSunsetAndNotForced resolves llms.<name>.force_after_sunset out of

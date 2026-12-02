@@ -121,6 +121,34 @@ llms:
 	}
 }
 
+// Custom header values can be credentials (`api-key`, `x-api-key`) and
+// can't be told apart from harmless ones, so every value is masked; the
+// header names and headers_env's env var NAMES stay visible for
+// debugging. Entries without headers print no empty `headers: {}` maps.
+func TestConfigCommand_MasksCustomHeaderValues(t *testing.T) {
+	out := runConfigCmdIn(t, `
+llms:
+  gateway:
+    base_url: https://gateway.example.com/v1
+    model: m
+    headers:
+      X-Example-Header: hdr-SECRET-value
+    headers_env:
+      X-Example-Key: EXAMPLE_GATEWAY_KEY
+`)
+	if strings.Contains(out, "hdr-SECRET-value") {
+		t.Errorf("custom header value leaked into config output:\n%s", out)
+	}
+	for _, want := range []string{"X-Example-Header", "***", "X-Example-Key", "EXAMPLE_GATEWAY_KEY"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("config output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "headers: {}") || strings.Contains(out, "headers_env: {}") {
+		t.Errorf("entries without headers must not print empty maps:\n%s", out)
+	}
+}
+
 func TestConfigCommand_PlainLLMsBaseURLRoundtrips(t *testing.T) {
 	// Symmetric roundtrip check for the llms.<name>.base_url branch.
 	out := runConfigCmdIn(t, `

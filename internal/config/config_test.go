@@ -879,6 +879,8 @@ func nonZeroConfig() Config {
 				APIKey:           "sk-test", // merge() copies for v0.4.x compat; deprecated, warnings nudge to env
 				TimeoutSec:       240,
 				ForceAfterSunset: &enabled, // v0.15 — opt-out for gemini auto-disable; exercised here so the merge-coverage reflector sees it
+				Headers:          map[string]string{"X-Example-Header": "test-value"},
+				HeadersEnv:       map[string]string{"X-Example-Key": "TEST_HEADER_ENV"},
 			},
 		},
 		Merge: MergeConfig{

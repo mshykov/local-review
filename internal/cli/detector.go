@@ -51,6 +51,20 @@ type LLM struct {
 	// a generic/removed default. Only meaningful for provider agents;
 	// CLI agents inject under CanonicalAPIKeyEnv instead.
 	APIKeyEnv string
+	// Headers are a provider agent's custom HTTP headers
+	// (cfg.LLMs[name].Headers + HeadersEnv, env vars already read by
+	// agentselect.ProviderSpecsFromConfig), sent on the readiness probe
+	// and every chat call. Values may be credentials — never print them.
+	// Nil for CLI agents.
+	Headers map[string]string
+	// HeaderProblems is set instead of Headers when a provider's
+	// headers_env variables couldn't be resolved (unset, empty, or holding
+	// a control character) — env var and header names only, never values.
+	// Such a provider is never probed or called, because a declared header
+	// must not be left off a request: DetectProviders skips its probe, the
+	// pre-flight (light or strict) refuses it, and NewInvoker returns nil. doctor
+	// shows the problems; agentselect.Select warns when it was wanted.
+	HeaderProblems []string
 	// TimeoutSec is the per-call timeout (from config).
 	TimeoutSec int
 }

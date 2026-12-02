@@ -15,8 +15,8 @@ import (
 // value the package-level providerProbeFunc seam can point at. Plain
 // function alias so tests can swap it without an interface (the seam
 // is reassignment, not dependency injection).
-func providerProbe(ctx context.Context, baseURL, apiKey string, timeout time.Duration) error {
-	return provider.Probe(ctx, baseURL, apiKey, timeout)
+func providerProbe(ctx context.Context, baseURL, apiKey string, headers map[string]string, timeout time.Duration) error {
+	return provider.Probe(ctx, baseURL, apiKey, headers, timeout)
 }
 
 // ProbeStatus is the outcome of a pre-flight readiness probe.
@@ -380,7 +380,7 @@ func ProbeAll(ctx context.Context, llms []LLM, perLLMTimeout time.Duration, stri
 // providerProbe (which adapts internal/agents/provider.Probe); tests
 // pass deterministic fakes. Per-call (not a package global) so tests
 // can run in parallel without seam reassignment races.
-type ProviderProbeFunc func(ctx context.Context, baseURL, apiKey string, timeout time.Duration) error
+type ProviderProbeFunc func(ctx context.Context, baseURL, apiKey string, headers map[string]string, timeout time.Duration) error
 
 // ProbeAllWithInvokerFactory is the test-seam variant of ProbeAll.
 // Production code calls ProbeAll; this is exported only so the
@@ -402,6 +402,14 @@ func ProbeAllWithInvokerFactory(ctx context.Context, llms []LLM, perLLMTimeout t
 		wg.Add(1)
 		go func(idx int, llm LLM) {
 			defer wg.Done()
+			// Fail closed in BOTH modes, with the same message: a provider
+			// whose declared headers couldn't be resolved is neither probed
+			// (light) nor called (strict). NewInvoker's nil is the backstop.
+			if llm.BaseURL != "" && len(llm.HeaderProblems) > 0 {
+				results[idx] = ProbeResult{LLM: llm.Name, Status: ProbeError,
+					Err: fmt.Errorf("custom headers unresolved: %s", strings.Join(llm.HeaderProblems, "; "))}
+				return
+			}
 			// Provider agents in light mode: HTTP /v1/models is enough.
 			// In strict mode, fall through to the Invoker path below,
 			// which exercises the configured model via a real chat call.
@@ -442,7 +450,7 @@ func probeProviderLight(ctx context.Context, llm LLM, timeout time.Duration, pro
 	pctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	err := providerProbeFn(pctx, llm.BaseURL, llm.APIKey, timeout)
+	err := providerProbeFn(pctx, llm.BaseURL, llm.APIKey, llm.Headers, timeout)
 	duration := time.Since(start)
 	if err == nil {
 		return ProbeResult{LLM: llm.Name, Status: ProbeReady, Duration: duration}

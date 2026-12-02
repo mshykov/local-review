@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/mshykov/local-review/internal/llm"
 )
 
 // isHTTPScheme reports whether s parses as an http:// or https:// URL.
@@ -38,11 +40,16 @@ func isHTTPScheme(s string) bool {
 // configured model id specifically must be loaded, not just the
 // endpoint reachable.
 //
+// headers are the provider's resolved custom headers (nil for none),
+// applied exactly as on the review call (llm.SetRequestHeaders): a
+// gateway that requires one would otherwise refuse the probe and be
+// reported unreachable even though reviews would succeed.
+//
 // On success: nil. On failure: an error describing the problem
 // (connection refused, 4xx/5xx, garbled response, timeout). The
 // caller (doctor / pre-flight) decides how to surface it; this
 // function stays purely diagnostic.
-func Probe(ctx context.Context, baseURL, apiKey string, timeout time.Duration) error {
+func Probe(ctx context.Context, baseURL, apiKey string, headers map[string]string, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
@@ -63,17 +70,14 @@ func Probe(ctx context.Context, baseURL, apiKey string, timeout time.Duration) e
 	if err != nil {
 		return fmt.Errorf("build request: %w", err)
 	}
-	if apiKey != "" {
-		// Only set Authorization when we actually have a key — same
-		// reason as llm.Client: sending `Bearer ` with an empty token
-		// breaks some local OpenAI-compat servers (Ollama, vLLM) that
-		// expect the header absent in unauthenticated mode.
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
+	llm.SetRequestHeaders(req.Header, apiKey, headers)
 
-	resp, err := http.DefaultClient.Do(req)
+	// Not http.DefaultClient: a redirect must not carry the custom headers
+	// off the configured endpoint (llm.RedirectPolicy).
+	client := &http.Client{CheckRedirect: llm.RedirectPolicy(headers)}
+	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("reach %s: %w", url, err)
+		return fmt.Errorf("reach %s: %w", url, llm.RedactRefusedRedirect(err))
 	}
 	defer resp.Body.Close()
 

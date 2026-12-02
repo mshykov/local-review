@@ -981,3 +981,29 @@ func TestAgentExcludedBySunset_DrivesEveryDoctorSunsetDecision(t *testing.T) {
 		})
 	}
 }
+
+// A provider skipped for unresolvable custom headers was never probed, so
+// its row must name the unresolved variable and header instead of the
+// generic "probe failed" note, which would send the user after the
+// network.
+func TestPrintLLMRow_ProviderWithHeaderProblemsNamesThem(t *testing.T) {
+	llm := cli.LLM{Name: "gateway", BaseURL: "https://gateway.example.com/v1",
+		HeaderProblems: []string{"$EXAMPLE_KEY (header X-Example-Key) is unset or empty"}}
+	status, auth := classify(llm, "")
+	if status != statusProviderUnreachable {
+		t.Fatalf("status = %v, want statusProviderUnreachable", status)
+	}
+	var b bytes.Buffer
+	printLLMRow(&b, llm, status, auth, "", false, time.Now().UTC())
+	out := b.String()
+	for _, want := range []string{"not ready", "llms.gateway.headers_env", "$EXAMPLE_KEY", "X-Example-Key"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("row missing %q:\n%s", want, out)
+		}
+	}
+	for _, wrong := range []string{"probe failed", "unreachable"} {
+		if strings.Contains(out, wrong) {
+			t.Errorf("no probe ran, so the row must not say %q:\n%s", wrong, out)
+		}
+	}
+}

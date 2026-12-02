@@ -136,7 +136,7 @@ review:
 
 You can ship the whole pack of overrides this way — see [Customise for your team](#customise-for-your-team) below.
 
-> **Security: a repo's `.local-review.yml` is untrusted by default.** Because it ships inside code you might be reviewing for the first time, the execution / network / secret / location fields — `llms.<name>.cli_path` (runs a binary), `base_url` (sends your diff to a server), `api_key` / `api_key_env`, an **absolute** `prompts.pack_dir`, and `storage.base_path` — are **ignored when they come from the repo config**, with a warning. House-rules fields still apply, but when a repo config sets `prompts.prepend/append`, `review.exclude`, or `llms.*.enabled`, a `NOTE` on stderr flags that the repo under review is shaping its own review. House-rules fields (`prompts`, `review`, model/timeout) still apply. Put `cli_path` / `base_url` / `api_key` in your own `~/.local-review.yml` instead, or — if you genuinely trust the repo (e.g. a team-standardised LAN Ollama endpoint) — set `LOCAL_REVIEW_TRUST_REPO_CONFIG=1`.
+> **Security: a repo's `.local-review.yml` is untrusted by default.** Because it ships inside code you might be reviewing for the first time, the execution / network / secret / location fields — `llms.<name>.cli_path` (runs a binary), `base_url` (sends your diff to a server), `api_key` / `api_key_env`, `headers` / `headers_env` (custom HTTP headers on every provider request), an **absolute** `prompts.pack_dir`, and `storage.base_path` — are **ignored when they come from the repo config**, with a warning. House-rules fields still apply, but when a repo config sets `prompts.prepend/append`, `review.exclude`, or `llms.*.enabled`, a `NOTE` on stderr flags that the repo under review is shaping its own review. House-rules fields (`prompts`, `review`, model/timeout) still apply. Put `cli_path` / `base_url` / `api_key` / `headers` in your own `~/.local-review.yml` instead, or — if you genuinely trust the repo (e.g. a team-standardised LAN Ollama endpoint) — set `LOCAL_REVIEW_TRUST_REPO_CONFIG=1`.
 
 **4. Review your current branch** vs `main`:
 
@@ -407,6 +407,30 @@ Every provider entry lives under `llms.<your-name>:` with `base_url` / `model` /
 | vLLM | `http://your-host/v1` | Self-hosted. |
 
 The fastest way to set any of these up is `local-review init`, which writes a working `.local-review.yml` from a preset.
+
+### Custom HTTP headers
+
+Some endpoints need more than a bearer key — an API gateway's tenant or routing header, OpenRouter's `HTTP-Referer` / `X-Title` attribution headers, or an `api-key` / `x-api-key` auth header. Add them to the provider entry, next to `base_url`:
+
+```yaml
+# ~/.local-review.yml
+llms:
+  gateway:                       # any name you like
+    base_url: https://llm-gateway.example.com/v1
+    model: gpt-5.6-luna
+    headers:                     # literal values — nothing secret here
+      X-Tenant: my-team
+    headers_env:                 # header → NAME of the env var holding its value
+      x-api-key: GATEWAY_API_KEY
+```
+
+- Headers go on every request that provider makes — the `/models` readiness probe and each review call — after the built-in ones, so a custom `Authorization` replaces the `api_key_env` bearer (for a gateway with a non-Bearer scheme). `api_key_env` still works alongside.
+- Keep secrets in `headers_env` (the `api_key_env` pattern). If a variable it names is unset or empty, that provider is **never probed or called** — a declared header is never left off a request. `local-review doctor` shows it as `not ready` with the variable named, and a review warns whenever it would have run that provider.
+- A remote endpoint normally requires `api_key_env`; once custom headers are set, local-review lets the endpoint decide and shows its 401 as-is. If `/models` answers but the chat call is then rejected while your `api_key_env` variable is empty (and you set no custom `Authorization`), the error also names that variable.
+- Validated at load: `Host`, `Content-Length`, `Content-Type`, `Transfer-Encoding` and the other connection-level headers are rejected, as are invalid names, duplicates (names are case-insensitive), empty values, and control characters.
+- Headers never follow a redirect off your endpoint: with custom headers set, a redirect to another host or port, or from `https` to `http`, is refused with an error (an `http`→`https` upgrade on the default ports is still followed). Go itself would forward every other header there — and `Authorization` too on a port or scheme change or to a subdomain — and re-send the diff on a 307/308. Point `base_url` at the final URL.
+- Values never print — `local-review config` masks them — and both fields are ignored from an untrusted repo-level `.local-review.yml` (see the security note above). On an entry without `base_url` (a CLI agent) they're ignored with a warning.
+- A config layer's `headers` (or `headers_env`) map replaces a lower layer's whole map; an empty `headers: {}` is ignored, so it can't clear one set in `~/.local-review.yml`.
 
 ## Pre-commit hook
 

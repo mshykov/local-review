@@ -40,6 +40,24 @@ llms:
   #   model: gpt-5.6-luna
   #   api_key_env: OPENAI_API_KEY
 
+  # An endpoint behind an API gateway / proxy that needs extra HTTP headers
+  # (a tenant or routing header, an `api-key` / `x-api-key` auth header).
+  # They go on every request — the /models readiness probe and each review
+  # call — after the built-in ones, so a custom Authorization replaces the
+  # api_key_env bearer. `headers` takes literal values; `headers_env` maps a
+  # header to the NAME of the env var holding a secret value (unset → this
+  # provider is never called; `local-review doctor` shows why). Like
+  # base_url, both are ignored from a repo-level config unless
+  # LOCAL_REVIEW_TRUST_REPO_CONFIG=1 — keep them in ~/.local-review.yml.
+  #
+  # gateway:
+  #   base_url: https://llm-gateway.example.com/v1
+  #   model: gpt-5.6-luna
+  #   headers:
+  #     X-Tenant: my-team
+  #   headers_env:
+  #     x-api-key: GATEWAY_API_KEY
+
   # CLI agents are auto-detected — listing them is optional, but if you
   # do, the same shape works (no base_url needed; the runtime locates
   # the binary). Use this only to pin a specific model or disable one.
