@@ -13,7 +13,9 @@ import (
 // Orchestrator coordinates parallel reviews from multiple LLMs.
 //
 // invokerFactory is an in-package test seam. Production code uses
-// cli.NewInvoker; orchestrator_test.go swaps in fake invokers with
+// cli.NewReviewInvoker (so HTTP provider agents get the same review
+// output-format instruction CLI agents build for themselves);
+// orchestrator_test.go swaps in fake invokers with
 // controlled durations so the streaming contract (channel emits in
 // completion order, closes after all done) can be pinned without
 // shelling out to real CLIs. Kept unexported to avoid leaking the
@@ -29,7 +31,7 @@ func NewOrchestrator(llms []cli.LLM, storage *ReviewStorage) *Orchestrator {
 	return &Orchestrator{
 		llms:           llms,
 		storage:        storage,
-		invokerFactory: cli.NewInvoker,
+		invokerFactory: cli.NewReviewInvoker,
 	}
 }
 

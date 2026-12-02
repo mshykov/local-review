@@ -2,8 +2,13 @@ package multi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -386,5 +391,46 @@ func TestRunParallel_ModeReflectsBackendKind(t *testing.T) {
 	}
 	if modes["local"] != "provider" {
 		t.Errorf("provider agent mode = %q, want \"provider\"", modes["local"])
+	}
+}
+
+// The review fan-out uses cli.NewReviewInvoker by default, so an HTTP
+// provider agent's review request carries the same output-format
+// instruction a CLI agent builds for itself (pinned on the wire).
+func TestRunParallel_ProviderReviewCarriesTheFormatInstruction(t *testing.T) {
+	var mu sync.Mutex
+	var system string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct{ Role, Content string } `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		for _, m := range req.Messages {
+			if m.Role == "system" {
+				system = m.Content
+			}
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"## Critical Issues\n\nNone."}}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	llms := []cli.LLM{{Name: "gateway", BaseURL: srv.URL, Model: "m", TimeoutSec: 30}}
+	orch := NewOrchestrator(llms, NewStorage(t.TempDir()))
+	ch, err := orch.RunParallel(context.Background(), "## Pack\n", "diff", "abc123", "main")
+	if err != nil {
+		t.Fatalf("RunParallel: %v", err)
+	}
+	for r := range ch {
+		if r.Error != nil {
+			t.Fatalf("provider review failed: %v", r.Error)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(system, "Output format for this review") || !strings.HasPrefix(system, "## Pack\n") {
+		t.Errorf("the provider's system prompt must be the pack plus the review output format, got %q", system)
 	}
 }

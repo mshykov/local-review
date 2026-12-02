@@ -376,7 +376,9 @@ func runLive(ctx context.Context, c Case, llm cli.LLM, timeout time.Duration) (s
 // argument is enough to express "same case, different prompt" —
 // no other code path differs.
 func runLiveWithPrompt(ctx context.Context, c Case, llm cli.LLM, timeout time.Duration, systemPrompt string) (string, cli.TokenUsage, error) {
-	invoker := cli.NewInvoker(llm)
+	// NewReviewInvoker, like the review fan-out, so a provider agent is
+	// benched with the same output-format instruction a CLI agent gets.
+	invoker := cli.NewReviewInvoker(llm)
 	if invoker == nil {
 		return "", cli.TokenUsage{}, fmt.Errorf("no invoker for llm %q", llm.Name)
 	}

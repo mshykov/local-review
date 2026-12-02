@@ -32,7 +32,8 @@ type Invoker interface {
 	// Review takes a system prompt (the resolved pack) and a diff,
 	// returns the model's review text plus token usage. The production
 	// review path asks for markdown (buildReviewPrompt appends a
-	// "markdown not JSON" override); a structured-JSON mode is reserved
+	// "markdown not JSON" override — CLI invokers inside Review, provider
+	// invokers through cli.NewReviewInvoker); a structured-JSON mode is reserved
 	// for the future (Resolve appends the findings schema only when
 	// ResolveOptions.RequireJSON is set, which no production caller does
 	// today). The invoker doesn't know or care which; it just shuttles
