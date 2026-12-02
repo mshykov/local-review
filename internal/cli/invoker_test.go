@@ -199,6 +199,24 @@ func TestBuildReviewPrompt(t *testing.T) {
 	}
 }
 
+// An empty severity section must come back as a bare "None.": the exit
+// gate reads anything under Critical / Major other than a bare
+// no-findings placeholder as a finding, so a reviewer that lists what it
+// checked there fails a clean review. The sentence is pinned exactly, and
+// it must stay formatting-only — naming the gate would invite the model
+// to downgrade real findings.
+func TestBuildReviewPrompt_AsksForBareNoneUnderEmptyHeadings(t *testing.T) {
+	const instruction = "Under a heading with no findings,\nwrite only \"None.\" — notes on what you checked belong under\n## Info / Notes."
+	if got := buildReviewPrompt("## Custom Pack\n"); !contains(got, instruction) {
+		t.Fatalf("override lacks the empty-section instruction %q:\n%s", instruction, got)
+	}
+	for _, leak := range []string{"gate", "exit", "block", "fail", "pre-commit"} {
+		if contains(strings.ToLower(multiLLMOutputOverride), leak) {
+			t.Errorf("the shipped output-format instruction must stay formatting-only, but mentions %q", leak)
+		}
+	}
+}
+
 func contains(s, substr string) bool {
 	return strings.Contains(s, substr)
 }

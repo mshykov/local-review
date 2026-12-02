@@ -34,24 +34,33 @@ const subprocessWaitDelay = 5 * time.Second
 // JSON depending on what the resolved system prompt asked for).
 type Invoker = agents.Invoker
 
+// diffSectionHeader separates the system prompt from the diff body in the
+// prompt every CLI invoker builds.
+const diffSectionHeader = "\n\n# Diff\n\n"
+
 // multiLLMOutputOverride tells the agent to respond in markdown
 // instead of JSON. The prompt packs mandate JSON output for the
 // single-LLM path (which parses structured findings); multi-LLM
 // agents need to emit markdown so the merger can consolidate prose
 // across reviewers. We append this AFTER the pack so the LLM's most
 // recent instruction wins.
-// diffSectionHeader separates the system prompt from the diff body in the
-// prompt every CLI invoker builds.
-const diffSectionHeader = "\n\n# Diff\n\n"
-
+//
+// It also asks for a bare "None." under an empty severity heading: the
+// exit gate (review.IsBlockingMarkdown) reads anything under Critical /
+// Major other than a bare no-findings placeholder as a finding, so
+// verification notes written there kept exit code 2 on reviews with zero
+// findings. Phrased as formatting only — telling the model about the gate
+// would invite it to downgrade real findings.
 const multiLLMOutputOverride = `
 
 ---
 **Output format for this review**: respond in human-readable markdown
 with severity headings (## Critical Issues, ## Major Issues, ## Warnings,
 ## Info / Notes). Each finding: file path + line number, short title,
-brief explanation, suggested fix. Do NOT return JSON — a separate
-merger step will consolidate findings across reviewers.
+brief explanation, suggested fix. Under a heading with no findings,
+write only "None." — notes on what you checked belong under
+## Info / Notes. Do NOT return JSON — a separate merger step will
+consolidate findings across reviewers.
 `
 
 // buildReviewPrompt assembles the per-agent review prompt from the

@@ -386,6 +386,32 @@ func TestMergePromptRendersByReviewCount(t *testing.T) {
 	}
 }
 
+// Both branches of the merge template (single reviewer / several) must
+// ask for a bare "None." under an empty severity heading: the exit gate
+// reads anything else under Critical / Major as a finding. The bullet is
+// pinned exactly and must stay formatting-only (no mention of the gate).
+func TestMergePrompt_AsksForBareNoneUnderEmptyHeadingsInBothBranches(t *testing.T) {
+	const instruction = "- Under a severity heading with no findings, write only `None.` (after its italic description line)\n"
+	for _, leak := range []string{"gate", "exit", "block", "fail", "pre-commit"} {
+		if strings.Contains(strings.ToLower(instruction), leak) {
+			t.Errorf("the instruction must stay formatting-only, but mentions %q", leak)
+		}
+	}
+	tmpl, err := template.New("merge").Parse(mergePromptTemplate)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	for _, n := range []int{1, 3} {
+		var buf bytes.Buffer
+		if err := tmpl.Execute(&buf, MergeInput{ReviewCount: n, LLMNames: "claude", ConsensusThreshold: 2}); err != nil {
+			t.Fatalf("execute n=%d: %v", n, err)
+		}
+		if !strings.Contains(buf.String(), instruction) {
+			t.Errorf("n=%d: merge prompt lacks the empty-section instruction %q", n, instruction)
+		}
+	}
+}
+
 // assertPromptContainsAndExcludes checks that out contains every string in
 // mustHave and none of the strings in mustNot.
 func assertPromptContainsAndExcludes(t *testing.T, out string, mustHave, mustNot []string) {
