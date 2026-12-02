@@ -75,8 +75,10 @@ func New(name, baseURL, apiKey, apiKeyEnv, model string, timeoutSec int) *Invoke
 }
 
 // Review wraps a system prompt + diff into a chat-completions call.
-// The production review path asks for markdown (buildReviewPrompt
-// appends a "respond in markdown, NOT JSON" override); a structured-JSON
+// It sends systemPrompt as given: on the review path cli.NewReviewInvoker
+// has already appended the "respond in markdown, NOT JSON" override
+// (buildReviewPrompt), while audit sends its pack bare because the pack
+// prescribes its own output format. A structured-JSON
 // mode is reserved for the future (Resolve appends the findings schema
 // only when ResolveOptions.RequireJSON is set, which no production
 // caller does today). This invoker is format-agnostic; it just shuttles
